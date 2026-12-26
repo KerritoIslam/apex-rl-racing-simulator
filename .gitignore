@@ -8,3 +8,8 @@ build/
 dist/
 *.png
 !docs/**/*.png
+
+# Training/evaluation artifacts
+models/
+logs/
+

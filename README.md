@@ -22,29 +22,48 @@ sensors, checkpoints and rewards never diverge between modes.
   reproducible spawns, optional `human` / `rgb_array` rendering.
 - **Deterministic, rendering-free core**: fixed-timestep physics, sensors and track
   geometry use only NumPy; headless stepping runs at several thousand steps/second.
+- **DQN training framework** (`training/`): Stable-Baselines3 DQN on the unmodified
+  discrete `RacingEnv` with CUDA default, per-batch/per-epoch TensorBoard logs,
+  fixed-set validation loss, periodic evaluation and checkpoints, best-model saving,
+  latest checkpoints with replay buffers for full resume, dry-run mode, JSON
+  summaries, multi-track evaluation reports and a visual watcher built on the
+  game's own renderer.
 
 ## Installation
 
 Python 3.10+ is recommended (developed and tested on Python 3.14, Windows).
 
 ```powershell
-python -m pip install -r requirements.txt
-python -m pip install pytest        # only needed to run the test-suite
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -r requirements-train.txt   # CUDA 12.6 torch + SB3 (needed for full pytest suite)
+.venv\Scripts\python.exe -m pip install pytest                      # test runner
 ```
+
+`requirements-train.txt` installs `torch==2.14.1+cu126` for CUDA 12.6 and
+TensorBoard.  Training defaults to `--device cuda` and errors clearly if CUDA
+is unavailable instead of falling back to CPU; pass `--device cpu` to force
+CPU training.
 
 ## Quick Start
 
 Run everything from the project root.
 
 ```powershell
-python main.py                              # open the main menu
-python main.py --track neon --mode manual   # drive directly (ESC = pause)
-python main.py --mode simulation            # watch the autonomous demo driver
-python main.py --list-tracks                # print the track catalogue
-python main.py --headless-demo --track green_valley --laps 2
-python main.py --benchmark --steps 20000
-python main.py --screenshot shot.png --track neon --rays --debug
-python main.py --help
+.venv\Scripts\python.exe main.py                              # open the main menu
+.venv\Scripts\python.exe main.py --track neon --mode manual   # drive directly (ESC = pause)
+.venv\Scripts\python.exe main.py --mode simulation            # watch the autonomous demo driver
+.venv\Scripts\python.exe main.py --list-tracks                # print the track catalogue
+.venv\Scripts\python.exe main.py --headless-demo --track green_valley --laps 2
+.venv\Scripts\python.exe main.py --benchmark --steps 20000
+.venv\Scripts\python.exe main.py --screenshot shot.png --track neon --rays --debug
+.venv\Scripts\python.exe main.py --help
+
+# Separate DQN training framework (see training/README.md)
+.venv\Scripts\python.exe -m training.train_dqn --dry-run       # quick CUDA smoke run
+.venv\Scripts\python.exe -m training.train_dqn --track green_valley --timesteps 100000
+tensorboard --logdir logs
+.venv\Scripts\python.exe -m training.evaluate --model models/dqn/best_model.zip --all-tracks
+.venv\Scripts\python.exe -m training.watch_agent --model models/dqn/best_model.zip --track green_valley
 ```
 
 `main.py` is a thin launcher for `rl_racing.main.main()`.
@@ -198,11 +217,70 @@ EnvConfig(
 `termination_reason`, `truncation_reason`, `sensor_readings`, `track`,
 `action_mode`, and on reset `spawn`.
 
+## DQN Training, Evaluation & Watching (`training/`)
+
+A separate Stable-Baselines3 DQN framework lives in `training/`.  It imports
+`RacingEnv` unmodified (discrete 7-action table, 13-feature observation,
+headless training/evaluation), runs DQN with the simulator's default reward
+and episode rules, and never touches `rl_racing/`:
+
+```powershell
+.venv\Scripts\python.exe -m training.train_dqn --dry-run          # quick CUDA smoke run in models/dry_run
+.venv\Scripts\python.exe -m training.train_dqn                    # 100k DQN steps on green_valley, CUDA default
+.venv\Scripts\python.exe -m training.train_dqn --track neon --timesteps 50000 --seed 7
+.venv\Scripts\python.exe -m training.train_dqn --device cpu --timesteps 10000
+.venv\Scripts\python.exe -m training.train_dqn --resume models/dqn/latest_model.zip --timesteps 50000
+.venv\Scripts\python.exe -m training.evaluate --model models/dqn/best_model.zip --all-tracks
+.venv\Scripts\python.exe -m training.watch_agent --model models/dqn/best_model.zip --track green_valley
+```
+
+- **CUDA default**: `--device cuda` is the default and fails clearly when CUDA
+  is unavailable; no silent CPU fallback.  Use `--device cpu` explicitly.
+- **Epoch tracking**: every `--epoch-steps` (default `5000`) environment steps
+  the run reports training loss, validation loss and greedy evaluation
+  metrics, and saves checkpoints.  Per-batch logs (`--log-every`, default 1
+  gradient update) include epoch, step, loss, learning rate, step time, GPU
+  memory, elapsed time and ETA; all console output is mirrored to
+  `models/dqn/training.log`.
+- **Validation**: fixed transitions collected once from a separate seeded
+  random-policy `RacingEnv`, never added to replay; validation loss is Huber
+  Bellman loss against the target network.  Best-model selection uses greedy
+  evaluation performance, not validation loss.
+- **Artifacts**: `models/dqn/latest_model.zip` + `latest_replay_buffer.pkl`
+  (full resume pair), `best_model.zip` (no replay buffer), `final_model.zip`,
+  periodic model-only snapshots in `checkpoints/`, `training.log`,
+  `training_summary.json`; TensorBoard events under
+  `logs/dqn_<track>[_<run-name>]<n>/`.
+- **Full resume**: `--resume models/dqn/latest_model.zip` restores networks,
+  optimizer, counters, exploration schedule and replay buffer, then trains for
+  `--timesteps` new steps.  Best/final/periodic checkpoints intentionally have
+  no replay buffer and are rejected for resume.
+- **Dry run**: `--dry-run` uses `models/dry_run` and `logs/dry_run`, caps
+  `learning_starts` at 64 and runs only a few gradient batches (`--dry-run-batches`,
+  default 5; default effective steps 84).
+- **Periodic evaluation**: separate headless `RacingEnv`, fixed start line,
+  greedy actions, `--eval-episodes` episodes seeded `seed + i`.  Best model is
+  selected lexicographically by completion rate, mean reward, lower crash
+  rate, checkpoint completion and mean lap time; a final evaluation always
+  runs.
+- **Metrics**: completion / crash / truncation rates, mean and std reward,
+  episode length and simulated seconds, mean checkpoints and lap fraction,
+  lap times (mean / median / best / all), plus per-episode details in JSON.
+- **Watcher**: drives the headless env and renders through `RacingView` / HUD
+  (`RL AGENT` label).  `Esc` / window close stops; `F1` debug panel, `F2` rays,
+  `F3` checkpoints, `F4` racing line, `F6` minimap; `--fps 0` runs unpaced.
+
+Full flags, defaults, TensorBoard tags and metric definitions are documented in
+[`training/README.md`](training/README.md).  Training/evaluation artifacts under
+`models/` and `logs/` are git-ignored.
+
 ## Project Structure
 
 ```
 main.py                          launcher -> rl_racing.main.main()
 pytest.ini                       test configuration (tests/)
+requirements.txt                 runtime dependencies (numpy, pygame-ce, gymnasium)
+requirements-train.txt           training extras (stable-baselines3, torch cu126, tensorboard)
 rl_racing/
   main.py                        CLI (menu/manual/sim, headless demo, benchmark, screenshot)
   config/                        PhysicsConfig, SensorConfig, RewardConfig, EnvConfig,
@@ -215,22 +293,32 @@ rl_racing/
   game/                          car state, physics engine, camera, theme helpers,
                                  renderer, HUD, autopilot (DemoDriver), input handler,
                                  menus, RacingApp (Pygame layer)
+training/                        separate DQN framework: config, env factories, validation,
+                                 metrics, callbacks/monitor, train_dqn, evaluate, watch_agent,
+                                 agents (README.md has the full guide)
 tests/                           pytest suite (physics, sensors, tracks, rewards,
-                                 environment, determinism, game/UI, app, CLI)
+                                 environment, determinism, game/UI, app, CLI, training)
 ```
 
 Dependency direction: `config` / `utils` -> `tracks` / `sensors` -> `environment` ->
 `game` (Pygame) .  The core never imports Pygame; `RacingEnv` only imports the
-renderer lazily when `render_mode` is set.
+renderer lazily when `render_mode` is set.  `training/` depends on `rl_racing`
+read-only; the simulator never imports `training/`.
 
 ## Tests
 
 ```powershell
-python -m pytest                 # 191 tests, fully headless (SDL dummy driver)
-python -m pytest tests/test_environment.py -v
+.venv\Scripts\python.exe -m pytest                 # 234 tests, fully headless (SDL dummy driver)
+.venv\Scripts\python.exe -m pytest tests/test_environment.py -v
+.venv\Scripts\python.exe -m pytest tests/test_training.py -v
 ```
 
 The suite covers physics dynamics, ray sensors on synthetic geometry, track
 validation/projection/gates, reward shaping including checkpoint-farming exploits
 and out-lap handling, the Gymnasium API (`check_env` on every track and action
-mode), determinism, renderer/camera/input/menu/app behaviour and every CLI mode.
+mode), determinism, renderer/camera/input/menu/app behaviour and every CLI mode,
+plus the training framework (config validation, CUDA device enforcement,
+validation set/loss, dry-run execution, tiny end-to-end DQN runs,
+epochs/checkpoints/TensorBoard contents, full replay resume and missing-buffer
+errors, determinism, evaluation CLI, watcher and headless import check).  The
+`training` tests require the dependencies from `requirements-train.txt`.
